@@ -20,6 +20,9 @@ export function extractInline(node: Node, ctx: Partial<InlineText> = {}): Inline
     const el = child as HTMLElement;
     const tag = el.tagName.toLowerCase();
 
+    // 打印专用占位文案（如“附件不支持打印”）在页面上被 CSS 隐藏，不能当正文
+    if (el.getAttribute('data-type') === 'print-forbidden-placeholder') return;
+
     // 图片
     if (tag === 'img') {
       const src = el.getAttribute('src') || el.getAttribute('data-src') || '';
