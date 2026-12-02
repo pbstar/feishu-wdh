@@ -103,7 +103,8 @@ function extractDocxList(el: HTMLElement, ordered: boolean): ListBlock {
 
 /** 解析一个列表项块（含其嵌套子项） */
 function docxListItem(el: HTMLElement): ListItem {
-  const content = el.querySelector<HTMLElement>('.list-content');
+  // 无序/有序列表正文在 .list-content，待办列表在 .todo-block_content
+  const content = el.querySelector<HTMLElement>('.list-content, .todo-block_content');
   const children = docxChildLists(el);
   return {
     key: getBlockId(el) ?? undefined,
@@ -116,7 +117,11 @@ function docxListItem(el: HTMLElement): ListItem {
 
 /** .list-children 下的子列表块；虚拟化未渲染的项此处没有元素，跨屏采集时再合并 */
 function docxChildLists(el: HTMLElement): ListBlock[] {
-  const box = el.querySelector<HTMLElement>(':scope > .list-wrapper > .list > .list-children');
+  // 无序/有序列表的 .list-children 与 .list 平级挂在 .list-wrapper 下，
+  // 待办列表没有 .list-wrapper，直接挂在块上
+  const box =
+    el.querySelector<HTMLElement>(':scope > .list-wrapper > .list-children') ??
+    el.querySelector<HTMLElement>(':scope > .list-children');
   if (!box) return [];
   const lists: ListBlock[] = [];
   box
@@ -136,7 +141,18 @@ export function elementToBlock(el: HTMLElement): BlockNode[] {
   if (heading) {
     // 文档标题已占用 H1，章节标题整体降一级，保持单一 H1 层级
     const level = Math.min(6, Number(heading[1]) + 1) as 1 | 2 | 3 | 4 | 5 | 6;
-    return [{ type: 'heading', level, children: extractInline(el) }];
+    const own = el.querySelector<HTMLElement>('.heading-content');
+    if (!own) return [{ type: 'heading', level, children: extractInline(el) }];
+    // 标题可带嵌套子块（.heading-children）：标题只取自身内容，自动编号在
+    // .heading-order 里，子块拆成独立块输出，避免文字并进标题行
+    const order = el.querySelector<HTMLElement>('.heading-order');
+    const inline: InlineNode[] = [
+      ...(order ? extractInline(order) : []),
+      ...extractInline(own),
+    ];
+    const childrenBox = el.querySelector<HTMLElement>('.heading-children');
+    const subBlocks = childrenBox ? extractChildBlocks(childrenBox) : [];
+    return [{ type: 'heading', level, children: inline }, ...subBlocks];
   }
 
   if (LIST_BLOCK_TYPES.has(type)) return [extractDocxList(el, type === 'ordered')];
