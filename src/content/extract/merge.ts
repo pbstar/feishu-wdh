@@ -1,15 +1,15 @@
 // 跨屏采集的块合并：飞书虚拟滚动只渲染可视区域，区块的多次采集各有残缺，
 // 需按结构合并出完整版本。纯数据操作，不涉及 DOM。
 
-import type { BlockNode, ListBlock, ListItem, TableBlock } from '../../shared/types';
+import type { BlockNode, KeyedBlock, ListBlock, ListItem, TableBlock } from '../../shared/types';
 import { contentWeight, inlineWeight } from './walk';
 
 /**
  * 合并同一 block 的多次采集结果。返回 null 表示本次采集没有带来新内容。
- * 长代码块按重叠行拼接；表格逐格、列表逐项合并；其余块保留内容更多的一份。
+ * 容器按子块 ID 合并，长代码块按重叠行拼接，表格逐格、列表逐项合并。
  */
 export function mergeBlocks(existing: BlockNode[], next: BlockNode[]): BlockNode[] | null {
-  if (existing.length === 1 && next.length === 1) {
+  if (existing.length === 1 && next.length === 1 && existing[0].key === next[0].key) {
     const [a] = existing;
     const [b] = next;
     if (a.type === 'code' && b.type === 'code') {
@@ -25,8 +25,19 @@ export function mergeBlocks(existing: BlockNode[], next: BlockNode[]): BlockNode
       const list = mergeLists(a, b);
       if (JSON.stringify(list) !== JSON.stringify(a)) return [list];
     }
+    if (a.type === 'quote' && b.type === 'quote') {
+      const children = mergeBlocks(a.children, b.children);
+      return children ? [{ ...a, children }] : null;
+    }
+  } else if (existing.every(hasKey) && next.every(hasKey)) {
+    const merged = mergeChildBlocks(existing, next);
+    return JSON.stringify(merged) === JSON.stringify(existing) ? null : merged;
   }
   return contentWeight(next) > contentWeight(existing) ? next : null;
+}
+
+function hasKey(block: BlockNode): block is KeyedBlock {
+  return block.key !== undefined;
 }
 
 /** 同形状的表格逐格取内容更完整的一份；形状不一致时返回 null，由调用方按内容量取舍 */
@@ -36,7 +47,7 @@ function mergeTables(a: TableBlock, b: TableBlock): TableBlock | null {
   const rows = a.rows.map((row, i) =>
     row.map((cell, j) => (inlineWeight(b.rows[i][j]) > inlineWeight(cell) ? b.rows[i][j] : cell)),
   );
-  return { type: 'table', rows };
+  return { ...a, rows };
 }
 
 /** 按列表项 key（块 ID）合并多次采集，补全虚拟化未渲染的项；无 key 时退回按内容判重 */
@@ -55,13 +66,33 @@ function mergeLists(a: ListBlock, b: ListBlock): ListBlock {
     if (inlineWeight(item.children) > inlineWeight(current.children)) {
       current.children = item.children;
     }
-    if (item.sublist) {
-      current.sublist = current.sublist ? mergeLists(current.sublist, item.sublist) : item.sublist;
+    if (item.childBlocks) {
+      current.childBlocks = mergeChildBlocks(current.childBlocks ?? [], item.childBlocks);
     }
   };
   a.items.forEach(take);
   b.items.forEach(take);
   return { ...a, items };
+}
+
+/** 按相邻的已知子块确定插入位置。图片可能晚一屏才出现，不能一律追加到列表末尾。 */
+function mergeChildBlocks(existing: KeyedBlock[], next: KeyedBlock[]): KeyedBlock[] {
+  if (!existing.length) return next;
+  const previous = new Map(existing.map((block) => [block.key, block]));
+  const visible = new Set(next.map((block) => block.key));
+  const out: KeyedBlock[] = [];
+  let cursor = 0;
+  // 两屏共有的块以最新 DOM 顺序为准，保留旧屏已被回收的前缀及中间块
+  for (const block of next) {
+    while (cursor < existing.length && !visible.has(existing[cursor].key)) {
+      out.push(existing[cursor++]);
+    }
+    const old = previous.get(block.key);
+    if (old) cursor++;
+    const merged = old && mergeBlocks([old], [block]);
+    out.push(merged ? { ...merged[0], key: block.key } : old ?? block);
+  }
+  return out.concat(existing.slice(cursor));
 }
 
 /** 拼接同一代码块的两次分段采集 */

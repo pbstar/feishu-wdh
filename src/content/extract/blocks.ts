@@ -2,7 +2,15 @@
 // 正文由 .block[data-block-type] 系列块组成，块类型直接决定语义；
 // 不再兼容旧版文档的 h1/ul/table 等标签结构。
 
-import type { BlockNode, InlineNode, ListBlock, ListItem, TableBlock } from '../../shared/types';
+import type {
+  BlockNode,
+  InlineNode,
+  KeyedBlock,
+  ListBlock,
+  ListItem,
+  TableBlock,
+} from '../../shared/types';
+import { numberListBlocks } from '../../shared/lists';
 import { stripInvisible } from '../../shared/text';
 import { BLOCK_ID_ATTR, CODE_SCROLLER_SELECTOR } from '../selectors';
 import { extractInline } from './inline';
@@ -27,43 +35,49 @@ function extractTable(el: HTMLElement): TableBlock {
 function extractCellInline(cell: Element): InlineNode[] {
   const blockEls = cell.querySelectorAll<HTMLElement>(':scope > .render-unit-wrapper > .block');
   if (!blockEls.length) return extractInline(cell);
+  return cellBlocksToInline(Array.from(blockEls).flatMap(elementToBlock), 0);
+}
 
+/** 表格只能输出行内内容，递归保留列表项下的图片、引用和段落 */
+function cellBlocksToInline(blocks: BlockNode[], depth: number): InlineNode[] {
   const out: InlineNode[] = [];
-  const pushLine = (nodes: InlineNode[]) => {
-    if (!nodes.length) return;
+  for (const { block, start } of numberListBlocks(blocks, depth > 0)) {
+    const nodes = cellBlockToInline(block, depth, start);
+    if (!nodes.length) continue;
     if (out.length) out.push({ text: '\n' });
     out.push(...nodes);
-  };
-
-  blockEls.forEach((blockEl) => {
-    elementToBlock(blockEl).forEach((block) => {
-      switch (block.type) {
-        case 'heading':
-        case 'paragraph':
-          pushLine(block.children);
-          break;
-        case 'list':
-          pushLine(listToInline(block, 0));
-          break;
-        case 'image':
-          pushLine([{ type: 'image', src: block.src, alt: block.alt }]);
-          break;
-      }
-    });
-  });
+  }
   return out;
 }
 
+function cellBlockToInline(block: BlockNode, depth: number, start: number): InlineNode[] {
+  switch (block.type) {
+    case 'heading':
+    case 'paragraph':
+      return block.children;
+    case 'list':
+      return listToInline(block, depth, start);
+    case 'quote':
+      return cellBlocksToInline(block.children, depth);
+    case 'image':
+      return [{ type: 'image', src: block.src, alt: block.alt }];
+    case 'code':
+      return [{ text: block.code }];
+    default:
+      return [];
+  }
+}
+
 /** 列表压平成单元格内联内容：项目符号 + 缩进嵌套 */
-function listToInline(list: ListBlock, depth: number): InlineNode[] {
+function listToInline(list: ListBlock, depth: number, start: number): InlineNode[] {
   const out: InlineNode[] = [];
   list.items.forEach((item, i) => {
     if (out.length) out.push({ text: '\n' });
-    const marker = list.ordered ? `${i + 1}. ` : '• ';
+    const marker = list.ordered ? `${start + i}. ` : '• ';
     out.push({ text: '  '.repeat(depth) + marker }, ...item.children);
-    if (item.sublist) {
-      out.push({ text: '\n' }, ...listToInline(item.sublist, depth + 1));
-    }
+    if (!item.childBlocks) return;
+    const nodes = cellBlocksToInline(item.childBlocks, depth + 1);
+    if (nodes.length) out.push({ text: '\n' }, ...nodes);
   });
   return out;
 }
@@ -105,32 +119,35 @@ function extractDocxList(el: HTMLElement, ordered: boolean): ListBlock {
 function docxListItem(el: HTMLElement): ListItem {
   // 无序/有序列表正文在 .list-content，待办列表在 .todo-block_content
   const content = el.querySelector<HTMLElement>('.list-content, .todo-block_content');
-  const children = docxChildLists(el);
+  const childBlocks = docxChildBlocks(el);
+  // 虚拟化时父项正文可能还没渲染，不能把下级列表的正文当作父项内容
+  const own = content?.closest('.block') === el ? content : null;
+  const body = own ?? (childBlocks.length ? null : el);
   return {
     key: getBlockId(el) ?? undefined,
-    children: content ? extractInline(content) : extractInline(el),
-    sublist: children.length
-      ? { ...children[0], items: children.flatMap((list) => list.items) }
-      : undefined,
+    children: body ? extractInline(body) : [],
+    childBlocks: childBlocks.length ? childBlocks : undefined,
   };
 }
 
-/** .list-children 下的子列表块；虚拟化未渲染的项此处没有元素，跨屏采集时再合并 */
-function docxChildLists(el: HTMLElement): ListBlock[] {
+/** 只解析直接子块，孙级交给各块自己处理，避免把嵌套图片采集两遍 */
+function docxChildBlocks(el: HTMLElement): KeyedBlock[] {
   // 无序/有序列表的 .list-children 与 .list 平级挂在 .list-wrapper 下，
   // 待办列表没有 .list-wrapper，直接挂在块上
   const box =
     el.querySelector<HTMLElement>(':scope > .list-wrapper > .list-children') ??
     el.querySelector<HTMLElement>(':scope > .list-children');
   if (!box) return [];
-  const lists: ListBlock[] = [];
-  box
-    .querySelectorAll<HTMLElement>(':scope > .render-unit-wrapper > .block[data-block-type]')
-    .forEach((blockEl) => {
-      const type = blockEl.getAttribute('data-block-type') ?? '';
-      if (LIST_BLOCK_TYPES.has(type)) lists.push(extractDocxList(blockEl, type === 'ordered'));
-    });
-  return lists;
+  const children = box.querySelectorAll<HTMLElement>(
+    ':scope > .render-unit-wrapper > .block[data-block-type]',
+  );
+  return Array.from(children).flatMap(extractKeyedBlocks);
+}
+
+/** 分栏、标题可展开出多个子块。优先保留最内层块 ID，仅同一块拆分时用序号区分。 */
+function extractKeyedBlocks(el: HTMLElement, index: number): KeyedBlock[] {
+  const id = getBlockId(el) ?? `unkeyed-${index}`;
+  return elementToBlock(el).map((block, i) => ({ ...block, key: block.key ?? `${id}:${i}` }));
 }
 
 // ── 单个元素 → 块节点 ──
@@ -138,23 +155,7 @@ export function elementToBlock(el: HTMLElement): BlockNode[] {
   const type = el.getAttribute('data-block-type') ?? '';
 
   const heading = /^heading([1-9])$/.exec(type);
-  if (heading) {
-    // 文档标题已占用 H1，章节标题整体降一级，保持单一 H1 层级
-    const level = Math.min(6, Number(heading[1]) + 1) as 1 | 2 | 3 | 4 | 5 | 6;
-    const own = el.querySelector<HTMLElement>('.heading-content');
-    if (!own) return [{ type: 'heading', level, children: extractInline(el) }];
-    // 标题可带嵌套子块（.heading-children）：标题只取自身内容，自动编号在
-    // .heading-order 里，子块拆成独立块输出，避免文字并进标题行
-    const order = el.querySelector<HTMLElement>('.heading-order');
-    const inline: InlineNode[] = [
-      ...(order ? extractInline(order) : []),
-      ...extractInline(own),
-    ];
-    const childrenBox = el.querySelector<HTMLElement>('.heading-children');
-    const subBlocks = childrenBox ? extractChildBlocks(childrenBox) : [];
-    return [{ type: 'heading', level, children: inline }, ...subBlocks];
-  }
-
+  if (heading) return extractHeading(el, Number(heading[1]));
   if (LIST_BLOCK_TYPES.has(type)) return [extractDocxList(el, type === 'ordered')];
 
   if (type === 'code') {
@@ -173,6 +174,19 @@ export function elementToBlock(el: HTMLElement): BlockNode[] {
 
   // 文本块、图片块等：提取行内内容，独立图片拆成图片块
   return inlineToBlocks(extractInline(el));
+}
+
+function extractHeading(el: HTMLElement, depth: number): BlockNode[] {
+  // 文档标题已占用 H1，章节标题整体降一级，保持单一 H1 层级
+  const level = Math.min(6, depth + 1) as 1 | 2 | 3 | 4 | 5 | 6;
+  const own = el.querySelector<HTMLElement>('.heading-content');
+  if (!own) return [{ type: 'heading', level, children: extractInline(el) }];
+  // 标题只取自身内容和自动编号，嵌套子块单独输出
+  const order = el.querySelector<HTMLElement>('.heading-order');
+  const inline = [...(order ? extractInline(order) : []), ...extractInline(own)];
+  const childrenBox = el.querySelector<HTMLElement>('.heading-children');
+  const subBlocks = childrenBox ? extractChildBlocks(childrenBox) : [];
+  return [{ type: 'heading', level, children: inline }, ...subBlocks];
 }
 
 /** 将行内内容拆分：独立图片提升为 ImageBlock，其余归为段落 */
@@ -200,7 +214,9 @@ function inlineToBlocks(inline: InlineNode[]): BlockNode[] {
 function extractChildBlocks(root: HTMLElement): BlockNode[] {
   const children = Array.from(root.children) as HTMLElement[];
   if (!children.length) return inlineToBlocks(extractInline(root));
-  return children.flatMap((child) => elementToBlock(child));
+  return children.flatMap((child, index) =>
+    child.hasAttribute(BLOCK_ID_ATTR) ? extractKeyedBlocks(child, index) : elementToBlock(child),
+  );
 }
 
 /** 块 ID：正文块唯一标识，跨屏采集去重与列表项合并都依赖它 */
