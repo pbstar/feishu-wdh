@@ -3,62 +3,49 @@ import { stripInvisible } from '../../shared/text';
 
 // ── 行内内容提取 ──
 export function extractInline(node: Node, ctx: Partial<InlineText> = {}): InlineNode[] {
+  // 分栏宽度可能单独传入，也可能嵌在整栏里，不能按百分比文本过滤
+  if (node instanceof Element && node.classList.contains('grid-column-percent')) return [];
   const out: InlineNode[] = [];
-
-  const pushText = (text: string, c: Partial<InlineText>) => {
-    if (!text) return;
-    out.push({ text, ...c });
-  };
 
   node.childNodes.forEach((child) => {
     if (child.nodeType === Node.TEXT_NODE) {
-      pushText(stripInvisible(child.textContent ?? ''), ctx);
+      const text = stripInvisible(child.textContent ?? '');
+      if (text) out.push({ text, ...ctx });
       return;
     }
     if (child.nodeType !== Node.ELEMENT_NODE) return;
 
     const el = child as HTMLElement;
-    const tag = el.tagName.toLowerCase();
-
     // 打印专用占位文案（如“附件不支持打印”）在页面上被 CSS 隐藏，不能当正文
     if (el.getAttribute('data-type') === 'print-forbidden-placeholder') return;
-
-    // 图片
-    if (tag === 'img') {
-      const src = el.getAttribute('src') || el.getAttribute('data-src') || '';
-      if (src) out.push({ type: 'image', src, alt: el.getAttribute('alt') || undefined });
-      return;
-    }
-
-    // 链接
-    if (tag === 'a') {
-      const href = el.getAttribute('href') || undefined;
-      out.push(...extractInline(el, { ...ctx, link: href }));
-      return;
-    }
-
-    // 硬换行（Shift+Enter）：保留为换行，表格单元格渲染时再转为 <br>
-    if (tag === 'br') {
-      pushText('\n', ctx);
-      return;
-    }
-
     // 块内多个 .ace-line 是软/硬换行的行容器，行与行之间补换行，避免文字粘连
     if (el.classList.contains('ace-line') && out.length) {
-      pushText('\n', ctx);
+      out.push({ text: '\n', ...ctx });
     }
-
-    // 样式由渲染结果判定：飞书用 span + 内联样式表达加粗/斜体/删除线
-    const nextCtx: Partial<InlineText> = { ...ctx };
-    const style = getComputedStyle(el);
-    if (Number(style.fontWeight) >= 600) nextCtx.bold = true;
-    if (style.fontStyle === 'italic') nextCtx.italic = true;
-    if (style.textDecorationLine?.includes('line-through')) nextCtx.strike = true;
-
-    out.push(...extractInline(el, nextCtx));
+    out.push(...extractInlineElement(el, ctx));
   });
 
   return mergeInline(out);
+}
+
+function extractInlineElement(el: HTMLElement, ctx: Partial<InlineText>): InlineNode[] {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'img') {
+    const src = el.getAttribute('src') || el.getAttribute('data-src');
+    return src ? [{ type: 'image', src, alt: el.getAttribute('alt') || undefined }] : [];
+  }
+  if (tag === 'a') {
+    return extractInline(el, { ...ctx, link: el.getAttribute('href') || undefined });
+  }
+  if (tag === 'br') return [{ text: '\n', ...ctx }];
+
+  // 样式由渲染结果判定：飞书用 span + 内联样式表达加粗/斜体/删除线
+  const nextCtx = { ...ctx };
+  const style = getComputedStyle(el);
+  if (Number(style.fontWeight) >= 600) nextCtx.bold = true;
+  if (style.fontStyle === 'italic') nextCtx.italic = true;
+  if (style.textDecorationLine?.includes('line-through')) nextCtx.strike = true;
+  return extractInline(el, nextCtx);
 }
 
 /** 合并相邻同样式文本，去除空片段 */

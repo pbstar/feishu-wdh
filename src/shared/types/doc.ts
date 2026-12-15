@@ -22,7 +22,10 @@ interface InlineImage {
   localPath?: string;
 }
 
-export type BlockNode =
+/** 容器展开后保留内部块自身的 ID，避免跨屏时按可见位置误合并 */
+export type BlockNode = BlockContent & { key?: string };
+
+type BlockContent =
   | HeadingBlock
   | ParagraphBlock
   | ListBlock
@@ -51,11 +54,14 @@ export interface ListBlock {
 
 export interface ListItem {
   children: InlineNode[];
-  /** 嵌套子列表 */
-  sublist?: ListBlock;
+  /** 列表项下的图片、段落、子列表等按原文顺序交错排列 */
+  childBlocks?: KeyedBlock[];
   /** 块 ID 等稳定标识：跨屏采集同一项时用于合并，不参与渲染 */
   key?: string;
 }
+
+/** 子块可能在不同屏才渲染，用块 ID 合并，不能按文本或图片地址判重 */
+export type KeyedBlock = BlockNode & { key: string };
 
 interface QuoteBlock {
   type: 'quote';

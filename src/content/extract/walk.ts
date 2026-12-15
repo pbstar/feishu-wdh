@@ -10,7 +10,7 @@ interface BlockVisitor {
 function walkList(list: ListBlock, v: BlockVisitor): void {
   for (const item of list.items) {
     v.onInline?.(item.children);
-    if (item.sublist) walkList(item.sublist, v);
+    if (item.childBlocks) walkBlocks(item.childBlocks, v);
   }
 }
 
